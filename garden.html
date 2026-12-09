@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>AR Garden</title>
+<style>
+[hidden]{display:none!important}
+html,body{margin:0;height:100%;overflow:hidden;background:#10281a;font-family:system-ui,"Noto Sans Tamil",sans-serif;touch-action:none}
+#vid,canvas{position:fixed;inset:0;width:100%;height:100%}
+#vid{z-index:0}
+canvas{z-index:1}
+#hint{cursor:pointer}
+#vid{object-fit:cover}
+#start{position:fixed;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;text-align:center;color:#fff;background:linear-gradient(#1f5a36,#0d2218)}
+#start h1{margin:0;font-size:30px}
+#start p{margin:0;max-width:320px;opacity:.85;line-height:1.5}
+button{font:inherit;border:0;border-radius:999px;padding:14px 28px;background:#7ddc6b;color:#0d2218;font-weight:700;font-size:18px}
+#hint{position:fixed;z-index:2;top:calc(12px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);background:rgba(0,0,0,.55);color:#fff;padding:8px 14px;border-radius:999px;font-size:14px;white-space:nowrap}
+#card{position:fixed;z-index:3;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));max-width:480px;margin:auto;background:rgba(255,255,255,.96);border-radius:20px;padding:16px 18px;box-shadow:0 8px 30px rgba(0,0,0,.35);transform:translateY(160%);transition:transform .25s}
+#card.show{transform:none}
+#card h2{margin:0;font-size:24px;color:#1b5e20}
+#card small{color:#666;font-style:italic}
+#card p{margin:8px 0 0;line-height:1.55;color:#222}
+#x{position:absolute;top:8px;right:8px;padding:6px 12px;font-size:16px;background:#eee}
+</style>
+</head>
+<body>
+<video id="vid" playsinline muted autoplay></video>
+<div id="hint" hidden>Look around • Tap a plant</div>
+<div id="card"><button id="x">✕</button><h2 id="n"></h2><small id="e"></small><p id="d"></p></div>
+<div id="start">
+  <h1>🌿 AR Garden</h1>
+  <p>Tap Start and allow the camera. Turn around to find sunflowers ahead, roses to the right, coconut palms behind and tulips to the left. Tap any plant for details.</p>
+  <button id="go">Start</button>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+if (typeof THREE === 'undefined') { document.querySelector('#start p').textContent = 'Could not load the 3D library. Please check your internet connection and reload.'; throw new Error('three.js missing'); }
+window.onerror = (m) => { const h = document.getElementById('hint'); h.hidden = false; h.style.whiteSpace = 'normal'; h.textContent = 'Error: ' + m; };
+const T = THREE;
+const GROUND = -1.4;
+const scene = new T.Scene();
+const cam = new T.PerspectiveCamera(65, innerWidth / innerHeight, 0.05, 100);
+const ren = new T.WebGLRenderer({ alpha: true, antialias: true });
+ren.setPixelRatio(Math.min(devicePixelRatio, 2));
+ren.setSize(innerWidth, innerHeight);
+ren.setClearColor(0x000000, 0);
+document.body.appendChild(ren.domElement);
+scene.add(new T.HemisphereLight(0xffffff, 0x446644, 0.9));
+const sun = new T.DirectionalLight(0xffffff, 0.8);
+sun.position.set(3, 6, 2);
+scene.add(sun);
+
+/* ---------- helpers: each plant is merged into ONE mesh (fast on phones) ---------- */
+const SPH = new T.SphereGeometry(1, 6, 4).toNonIndexed(), CYL = new T.CylinderGeometry(1, 1, 1, 6).toNonIndexed(), CON = new T.ConeGeometry(1, 1, 4).toNonIndexed();
+const rnd = (a, b) => a + Math.random() * (b - a), any = a => a[Math.floor(Math.random() * a.length)];
+const _v = new T.Vector3(), _s = new T.Vector3(), _q = new T.Quaternion(), _e = new T.Euler(), _m = new T.Matrix4(), _c = new T.Color();
+const MAT = new T.MeshLambertMaterial({ vertexColors: true });
+class P {
+  constructor() { this.pos = []; this.nor = []; this.col = []; }
+  add(g, c, x, y, z, sx, sy, sz, rx = 0, ry = 0, rz = 0, o = 'YXZ') {
+    const q = g.clone();
+    _m.compose(_v.set(x, y, z), _q.setFromEuler(_e.set(rx, ry, rz, o)), _s.set(sx, sy, sz));
+    q.applyMatrix4(_m);
+    _c.set(c).multiplyScalar(1 + rnd(-0.12, 0.12));
+    const cnt = q.attributes.position.count;
+    for (let i = 0; i < cnt; i++) this.col.push(_c.r, _c.g, _c.b);
+    this.pos.push(...q.attributes.position.array); this.nor.push(...q.attributes.normal.array);
+  }
+  mesh() {
+    const g = new T.BufferGeometry();
+    g.setAttribute('position', new T.Float32BufferAttribute(this.pos, 3));
+    g.setAttribute('normal', new T.Float32BufferAttribute(this.nor, 3));
+    g.setAttribute('color', new T.Float32BufferAttribute(this.col, 3));
+    const m = new T.Mesh(g, MAT); m.castShadow = true; return m;
+  }
+}
+const plant = f => { const p = new P(); f(p); const g = new T.Group(); g.add(p.mesh()); return g; };
+const stem = (p, x, y, z, h, r, c, rx = 0, rz = 0) => p.add(CYL, c, x, y + h / 2, z, r, h, r, rx, 0, rz);
+function leaf(p, x, y, z, L, W, c, yaw, up) {   // L = length, W = half width, up = angle above horizontal
+  const ex = x + Math.cos(up) * Math.sin(yaw) * L, ey = y + Math.sin(up) * L, ez = z + Math.cos(up) * Math.cos(yaw) * L;
+  p.add(SPH, c, (x + ex) / 2, (y + ey) / 2, (z + ez) / 2, W, W * 0.2, L / 2, -up, yaw, 0);
+  return [ex, ey, ez];
+}
+function petals(p, x, y, z, r, pc, cc, n, tilt, cs) {   // flat flower head (sunflower style); tilt turns it to face forward
+  const ct = Math.cos(tilt), st = Math.sin(tilt);
+  for (let i = 0; i < n; i++) {
+    const a = i / n * 6.283 + rnd(-0.06, 0.06), d = r * 0.62, px = Math.cos(a) * d, pz = Math.sin(a) * d;
+    p.add(SPH, pc, x + px, y - pz * st, z + pz * ct, r * 0.2, r * 0.07, r * 0.62, tilt, Math.PI / 2 - a, 0, 'XYZ');
+  }
+  p.add(SPH, cc, x, y + r * 0.05 * ct, z + r * 0.05 * st, r * cs, r * cs * 0.5, r * cs, tilt, 0, 0, 'XYZ');
+}
+function roseBloom(p, x, y, z, r, c) {            // layered rose: outer petals, inner petals, tight centre
+  const dk = new T.Color(c).multiplyScalar(0.78);
+  p.add(SPH, dk, x, y, z, r * 0.5, r * 0.4, r * 0.5);
+  for (let k = 0; k < 7; k++) { const a = k / 7 * 6.283; p.add(SPH, c, x + Math.cos(a) * r * 0.55, y + r * 0.08, z + Math.sin(a) * r * 0.55, r * 0.42, r * 0.32, r * 0.3, 0, -a, 0); }
+  for (let k = 0; k < 5; k++) { const a = k / 5 * 6.283 + 0.4; p.add(SPH, c, x + Math.cos(a) * r * 0.3, y + r * 0.22, z + Math.sin(a) * r * 0.3, r * 0.3, r * 0.26, r * 0.24, 0, -a, 0); }
+  p.add(SPH, dk, x, y + r * 0.34, z, r * 0.2, r * 0.2, r * 0.2);
+}
+function palmFrond(p, x, y, z, L, yaw, up) {      // coconut leaf: curved midrib with many leaflets on both sides
+  let px = x, py = y, pz = z;
+  for (let i = 1; i <= 13; i++) {
+    const t = i / 13, d = L * t * Math.cos(up), nx = x + Math.sin(yaw) * d, nz = z + Math.cos(yaw) * d, ny = y + L * (t * Math.sin(up) - 0.75 * t * t);
+    const hor = Math.hypot(nx - px, nz - pz);
+    leaf(p, px, py, pz, Math.hypot(hor, ny - py) * 1.05, 0.02, 0x6b7f35, yaw, Math.atan2(ny - py, hor));
+    if (i > 1) { const ll = 0.5 * (1 - 0.55 * t) + 0.05; for (const sd of [-1, 1]) leaf(p, nx, ny, nz, ll, 0.03, any([0x2f7d32, 0x3a8f3a, 0x4a9a3d]), yaw + sd * 1.15, -0.3 + rnd(-0.1, 0.1)); }
+    px = nx; py = ny; pz = nz;
+  }
+}
+const BUILD = {
+  sunflower: () => plant(p => {
+    stem(p, 0, 0, 0, 0.75, 0.024, 0x4f7d2c); stem(p, 0, 0.75, 0.037, 0.62, 0.02, 0x4f7d2c, 0.12, 0);
+    for (const y of [0.3, 0.55, 0.8, 1.0, 1.15]) leaf(p, 0, y, 0, 0.3, 0.15, any([0x3a8a35, 0x2f7a30]), rnd(0, 6.28), rnd(-0.1, 0.35));
+    p.add(SPH, 0x4f7d2c, 0, 1.33, 0.07, 0.1, 0.05, 0.1, 1.2, 0, 0);
+    petals(p, 0, 1.36, 0.08, 0.21, 0xf9a825, 0x3e2a14, 21, 1.2, 0.5);
+    petals(p, 0, 1.372, 0.092, 0.17, 0xffca28, 0x5a3a18, 21, 1.2, 0.3);
+  }),
+  rose: () => plant(p => {
+    for (let i = 0; i < 6; i++) stem(p, rnd(-0.06, 0.06), 0, rnd(-0.06, 0.06), rnd(0.4, 0.65), 0.012, 0x5a4630, rnd(-0.3, 0.3), rnd(-0.3, 0.3));
+    for (let i = 0; i < 80; i++) {
+      const a = rnd(0, 6.283), b = rnd(0, 1.4), rr = 0.4 * Math.sin(b) * rnd(0.6, 1);
+      leaf(p, Math.cos(a) * rr, 0.3 + 0.5 * Math.cos(b) * rnd(0.7, 1), Math.sin(a) * rr, 0.11, 0.05, any([0x1f6b2a, 0x2e7d32, 0x2a7330]), a, rnd(-0.3, 0.9));
+    }
+    const c = any([0xd81b3c, 0xf06292, 0xffd740, 0xff6f61, 0xf8f8f0]);
+    for (let i = 0; i < 7; i++) { const a = rnd(0, 6.283), rr = rnd(0.02, 0.3); roseBloom(p, Math.cos(a) * rr, 0.55 + 0.3 * Math.sqrt(1 - (rr / 0.4) ** 2), Math.sin(a) * rr, rnd(0.07, 0.09), c); }
+    for (let i = 0; i < 4; i++) { const a = rnd(0, 6.283), rr = rnd(0.1, 0.33); p.add(SPH, c, Math.cos(a) * rr, 0.5 + 0.25 * Math.sqrt(1 - (rr / 0.4) ** 2), Math.sin(a) * rr, 0.025, 0.04, 0.025); }
+  }),
+  coconut: () => plant(p => {
+    for (let i = 0; i < 12; i++) { const k = i / 11; stem(p, 0.38 * k * k, i * 0.3, 0, 0.33, 0.13 - 0.05 * k, i % 2 ? 0x9b7e5c : 0x846a4c); }
+    p.add(SPH, 0x6b5a3a, 0.38, 3.62, 0, 0.15, 0.12, 0.15);
+    for (let i = 0; i < 11; i++) palmFrond(p, 0.38, 3.65, 0, 1.7, i / 11 * 6.283 + rnd(-0.15, 0.15), rnd(0.25, 0.85));
+    for (let i = 0; i < 6; i++) p.add(SPH, i < 4 ? 0x6f9a3a : 0x8a6a45, 0.38 + Math.cos(i * 1.05) * 0.16, 3.5, Math.sin(i * 1.05) * 0.16, 0.1, 0.11, 0.1);
+  }),
+  tulip: () => plant(p => {
+    const cols = [0xe53935, 0xffd600, 0xf06292, 0xff7043, 0x8e24aa], base = any(cols);
+    for (let i = 0; i < 7; i++) {
+      const x = rnd(-0.22, 0.22), z = rnd(-0.22, 0.22), h = rnd(0.32, 0.48), c = Math.random() < 0.7 ? base : any(cols), yw = rnd(0, 6.28);
+      stem(p, x, 0, z, h, 0.009, 0x4f9a45);
+      for (let k = 0; k < 6; k++) { const a = k / 6 * 6.283; p.add(SPH, c, x + Math.cos(a) * 0.022, h + 0.04, z + Math.sin(a) * 0.022, 0.027, 0.06, 0.018, 0.18, -(a + 1.571), 0); }
+      p.add(SPH, c, x, h + 0.05, z, 0.022, 0.045, 0.022);
+      const e = leaf(p, x, 0.02, z, 0.2, 0.035, 0x3f9a43, yw, 1.0); leaf(p, e[0], e[1], e[2], 0.2, 0.03, 0x4aa84c, yw, 0.3);
+    }
+  })
+};
+const INFO = {
+  sunflower: { n: 'Sunflower', s: 'Helianthus annuus', d: 'Tall plant with a huge flower head that follows the sun when young. Seeds are eaten and pressed for cooking oil.' },
+  rose: { n: 'Rose', s: 'Rosa', d: 'Thorny flowering shrub prized for its fragrant blooms. Petals are used for rose water and gulkand.' },
+  coconut: { n: 'Coconut palm', s: 'Cocos nucifera', d: 'Gives coconut water, coconuts, oil and fibre, so it is often called the tree of life.' },
+  tulip: { n: 'Tulip', s: 'Tulipa', d: 'Spring bulb flower with cup-shaped blooms in many colours. Prefers cool weather.' }
+};
+
+/* ---------- light, shadows, grass ---------- */
+ren.shadowMap.enabled = true; ren.shadowMap.type = T.PCFSoftShadowMap;
+sun.position.set(3, 8, 2); sun.castShadow = true; sun.shadow.mapSize.set(1024, 1024);
+Object.assign(sun.shadow.camera, { left: -8, right: 8, top: 8, bottom: -8, near: 1, far: 30 });
+sun.shadow.camera.updateProjectionMatrix();
+const shadowGround = new T.Mesh(new T.PlaneGeometry(30, 30), new T.ShadowMaterial({ opacity: 0.35 }));
+shadowGround.rotation.x = -Math.PI / 2; shadowGround.position.y = GROUND + 0.005; shadowGround.receiveShadow = true; scene.add(shadowGround);
+const gp = new P();
+for (let i = 0; i < 380; i++) {
+  const a = rnd(0, 6.283), r = Math.sqrt(rnd(0.3, 50)), x = Math.cos(a) * r, z = Math.sin(a) * r;
+  for (let k = 0; k < 4; k++) { const h = rnd(0.12, 0.26); gp.add(CON, any([0x3f8f3a, 0x4caf50, 0x2e7d32, 0x66a83c]), x + rnd(-0.05, 0.05), GROUND + h / 2, z + rnd(-0.05, 0.05), 0.015, h, 0.015, rnd(-0.3, 0.3), 0, rnd(-0.3, 0.3)); }
+}
+for (let i = 0; i < 6; i++) { const a = rnd(0, 6.283), r = rnd(1.5, 6); gp.add(SPH, 0x8d8d8d, Math.cos(a) * r, GROUND + 0.05, Math.sin(a) * r, rnd(0.1, 0.25), rnd(0.06, 0.12), rnd(0.1, 0.2)); }
+const grass = gp.mesh(); grass.castShadow = false; scene.add(grass);
+
+/* ---------- plant the garden: 5 of each, each kind in its own corner ---------- */
+const hitboxes = [], swayers = [];
+const SECTORS = [   // ang: 0 = straight ahead at start, then clockwise; r = distance of the group; sp = spacing; sd = group radius
+  { k: 'sunflower', ang: 0, r: 3.0, sp: 0.55, sd: 1.0 },
+  { k: 'rose', ang: 1.571, r: 3.0, sp: 0.85, sd: 1.3 },
+  { k: 'coconut', ang: 3.1416, r: 4.6, sp: 1.5, sd: 2.2 },
+  { k: 'tulip', ang: 4.712, r: 2.6, sp: 0.55, sd: 1.1 }
+];
+SECTORS.forEach(sc => {
+  const cx = Math.sin(sc.ang) * sc.r, cz = -Math.cos(sc.ang) * sc.r, placed = [];
+  for (let c = 0; c < 5; c++) {
+    let x, z, t = 0;
+    do { const a = rnd(0, 6.283), r = sc.sd * Math.sqrt(Math.random()); x = cx + Math.cos(a) * r; z = cz + Math.sin(a) * r; }
+    while (!placed.every(q => Math.hypot(q[0] - x, q[1] - z) > sc.sp) && ++t < 80);
+    placed.push([x, z]);
+    const g = BUILD[sc.k](), sz = new T.Box3().setFromObject(g).getSize(new T.Vector3());
+    const hit = new T.Mesh(new T.BoxGeometry(Math.max(sz.x, 0.5), sz.y + 0.2, Math.max(sz.z, 0.5)), new T.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false }));
+    hit.position.y = sz.y / 2; hit.userData.plant = INFO[sc.k]; hit.userData.group = g; g.add(hit);
+    g.position.set(x, GROUND, z); g.rotation.y = sc.k === 'sunflower' ? Math.atan2(-x, -z) + rnd(-0.4, 0.4) : rnd(0, 6.283); g.userData.base = 1;
+    hitboxes.push(hit); swayers.push({ g, ph: rnd(0, 6) }); scene.add(g);
+  }
+});
+
+/* ---------- looking around ---------- */
+let gyro = false, yaw = 0, pitch = 0;
+const q1 = new T.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2), zee = new T.Vector3(0, 0, 1), eu = new T.Euler(), q0 = new T.Quaternion();
+addEventListener('deviceorientation', e => {
+  if (e.alpha == null) return;
+  gyro = true;
+  const o = ((screen.orientation && screen.orientation.angle) || window.orientation || 0) * Math.PI / 180;
+  const d = Math.PI / 180;
+  eu.set(e.beta * d, e.alpha * d, -e.gamma * d, 'YXZ');
+  cam.quaternion.setFromEuler(eu).multiply(q1).multiply(q0.setFromAxisAngle(zee, -o));
+});
+let down = null;
+const cv = ren.domElement;
+cv.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY, moved: 0 }; });
+cv.addEventListener('pointermove', e => {
+  if (!down) return;
+  const dx = e.clientX - down.x, dy = e.clientY - down.y;
+  down.moved += Math.abs(dx) + Math.abs(dy); down.x = e.clientX; down.y = e.clientY;
+  if (!gyro) { yaw -= dx * 0.005; pitch = Math.max(-1.2, Math.min(1.2, pitch - dy * 0.005)); cam.rotation.set(pitch, yaw, 0, 'YXZ'); }
+});
+cv.addEventListener('pointerup', e => { if (down && down.moved < 10) pick(e.clientX, e.clientY); down = null; });
+
+/* ---------- tap a plant ---------- */
+const ray = new T.Raycaster(), card = document.getElementById('card');
+let selected = null, selT = 0;
+function pick(x, y) {
+  ray.setFromCamera(new T.Vector2(x / innerWidth * 2 - 1, -(y / innerHeight) * 2 + 1), cam);
+  const h = ray.intersectObjects(hitboxes)[0];
+  if (!h) { card.classList.remove('show'); selected = null; return; }
+  const p = h.object.userData.plant;
+  n.textContent = p.n; e.textContent = p.s; d.textContent = p.d;
+  card.classList.add('show'); selected = h.object.userData.group; selT = 0;
+}
+x.onclick = () => { card.classList.remove('show'); selected = null; };
+
+/* ---------- loop ---------- */
+const clock = new T.Clock();
+function loop() {
+  requestAnimationFrame(loop);
+  const t = clock.getElapsedTime();
+  swayers.forEach(s => { s.g.rotation.z = Math.sin(t * 1.2 + s.ph) * 0.025; });
+  swayers.forEach(s => { const sc = s.g === selected ? 1 + Math.sin((selT += 0.002) * 40) * 0.04 : 1; s.g.scale.setScalar(sc * s.g.userData.base); });
+  ren.render(scene, cam);
+}
+addEventListener('resize', () => { cam.aspect = innerWidth / innerHeight; cam.updateProjectionMatrix(); ren.setSize(innerWidth, innerHeight); });
+
+/* ---------- start ---------- */
+const vid = document.getElementById('vid'), hint = document.getElementById('hint');
+async function openCamera() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
+    throw new Error(window.isSecureContext ? 'Camera not supported in this browser' : 'Camera needs HTTPS. Open the https:// link in Chrome or Safari');
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false }); }
+  catch (err) {
+    if (err.name === 'NotAllowedError' || err.name === 'SecurityError') throw err;
+    stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+  }
+  vid.muted = true; vid.setAttribute('playsinline', ''); vid.setAttribute('autoplay', '');
+  vid.srcObject = stream;
+  await vid.play();
+}
+async function tryCamera() {
+  try {
+    await openCamera();
+    vid.hidden = false;
+    hint.textContent = 'Camera on • Look around • Tap a plant';
+    return true;
+  } catch (err) {
+    vid.hidden = true;
+    document.body.style.background = 'linear-gradient(#8ed1fc,#e6f6ff)';
+    hint.style.whiteSpace = 'normal';
+    hint.textContent = 'No camera (' + (err.name === 'NotAllowedError' ? 'permission denied' : err.message) + '). Tap here to try again.';
+    return false;
+  }
+}
+document.getElementById('go').onclick = async () => {
+  document.getElementById('start').style.display = 'none';
+  hint.hidden = false; hint.textContent = 'Starting camera…';
+  loop();
+  if (window.DeviceOrientationEvent && DeviceOrientationEvent.requestPermission) {
+    try { await DeviceOrientationEvent.requestPermission(); } catch (_) {}
+  }
+  if (await tryCamera()) setTimeout(() => { if (!gyro) hint.textContent = 'Drag with your finger to look around • Tap a plant'; }, 1500);
+};
+hint.onclick = () => { if (vid.hidden) tryCamera(); };
+</script>
+</body>
+</html>
